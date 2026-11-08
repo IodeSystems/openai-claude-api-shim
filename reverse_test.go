@@ -146,7 +146,7 @@ func TestReverse_NotAChatCompletion(t *testing.T) {
 func TestReverse_TheCallersSignature(t *testing.T) {
 	var out strings.Builder
 	s := NewReverseStream(func(b []byte) { out.Write(b) }, "m", "dun-sig")
-	s.Feed([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r\"}}]}\n\n"))
+	s.Feed([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r\"},\"finish_reason\":\"stop\"}]}\n\n"))
 	if err := s.End(); err != nil {
 		t.Fatal(err)
 	}
@@ -168,5 +168,65 @@ func TestReverseError(t *testing.T) {
 func TestEstimateTokens(t *testing.T) {
 	if n := EstimateTokens([]byte(`{"system":"12345678","messages":[{"role":"user","content":"hi"}]}`)); n < 3 {
 		t.Errorf("%d", n)
+	}
+}
+
+// events lists the SSE event names of a translated stream, in order.
+func events(got string) []string {
+	var order []string
+	for _, line := range strings.Split(got, "\n") {
+		if e, ok := strings.CutPrefix(line, "event: "); ok {
+			order = append(order, e)
+		}
+	}
+	return order
+}
+
+func TestReverseStream_DroppedMidToolCallIsAnErrorNotToolUse(t *testing.T) {
+	var out strings.Builder
+	s := NewReverseStream(func(b []byte) { out.Write(b) }, "m", "sig")
+	s.Feed([]byte(`data: {"id":"c","choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","function":{"name":"write","arguments":"{\"content\":\"hal"}}]}}]}` + "\n\n"))
+	if err := s.End(); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if strings.Contains(got, "message_delta") || strings.Contains(got, "message_stop") || strings.Contains(got, "content_block_stop") {
+		t.Errorf("a cut tool call ended like a finished one:\n%s", got)
+	}
+	ev := events(got)
+	if ev[len(ev)-1] != "error" || !strings.Contains(got, `"type":"api_error"`) || !strings.Contains(got, "the reply is incomplete") {
+		t.Errorf("no error event last:\n%s", got)
+	}
+	n := len(got)
+	s.End()
+	s.Feed([]byte(`data: {"choices":[{"delta":{"content":"late"}}]}` + "\n\n"))
+	if out.Len() != n {
+		t.Errorf("sent after the error: %s", out.String()[n:])
+	}
+}
+
+func TestReverseStream_DroppedMidTextIsAnErrorNotEndTurn(t *testing.T) {
+	var out strings.Builder
+	s := NewReverseStream(func(b []byte) { out.Write(b) }, "m", "sig")
+	s.Feed([]byte(`data: {"id":"c","choices":[{"delta":{"content":"half a sen"}}]}` + "\n\ndata: [DONE]\n\n"))
+	s.End()
+	if got := strings.Join(events(out.String()), " "); got != "message_start content_block_start content_block_delta error" {
+		t.Errorf("events: %s", got)
+	}
+	if strings.Contains(out.String(), "end_turn") {
+		t.Errorf("a cut text reply was an end_turn:\n%s", out.String())
+	}
+}
+
+func TestReverseStream_FinishReasonStillEndsNormally(t *testing.T) {
+	for finish, stop := range map[string]string{"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"} {
+		var out strings.Builder
+		s := NewReverseStream(func(b []byte) { out.Write(b) }, "m", "sig")
+		s.Feed([]byte(`data: {"id":"c","choices":[{"delta":{"content":"hi"},"finish_reason":"` + finish + `"}]}` + "\n\n"))
+		s.End()
+		got := out.String()
+		if strings.Join(events(got), " ") != "message_start content_block_start content_block_delta content_block_stop message_delta message_stop" || !strings.Contains(got, `"stop_reason":"`+stop+`"`) {
+			t.Errorf("%s:\n%s", finish, got)
+		}
 	}
 }

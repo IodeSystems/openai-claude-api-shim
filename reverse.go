@@ -627,6 +627,20 @@ func (s *ReverseStream) event(data []byte) {
 // End closes the message. Safe to call more than once, and on a stream that
 // ended without [DONE]. It reports a stream that held no chat completion chunk at
 // all, and sends nothing then, so the host can answer with an error of its own.
+//
+// A stream that ended with no finish_reason was cut: the backend dropped the
+// connection (or sent [DONE] early). Whatever it had sent is incomplete, and a
+// tool call's arguments may be half of what the model meant (half a file
+// write). Ending that stream normally with stop_reason "tool_use" or
+// "end_turn" tells a Messages client to run the call or accept the text. So End
+// sends an error event instead, and the client fails the request and runs no
+// tool. Text-only cuts get the same: an incomplete reply is not end_turn.
+//
+// The open block gets no content_block_stop, and no message_delta or
+// message_stop follows. That matches Anthropic's own streams, which send
+// "event: error" mid-message and stop. A stop on the half block would claim the
+// block finished. End still returns nil: the error went to the client, and the
+// caller has nothing to add (the 200 and its headers have already gone).
 func (s *ReverseStream) End() error {
 	if s.done {
 		return nil
@@ -636,6 +650,13 @@ func (s *ReverseStream) End() error {
 		return fmt.Errorf("reply is not a chat completion stream")
 	}
 	s.start("")
+	if s.finish == "" {
+		s.send("error", map[string]any{"type": "error", "error": map[string]string{"type": "api_error",
+			"message": "upstream stream ended before the reply finished: the reply is incomplete"}})
+		s.open = ""
+		s.done = true
+		return nil
+	}
 	s.closeBlock()
 	s.send("message_delta", map[string]any{"type": "message_delta",
 		"delta": map[string]any{"stop_reason": stopReason(s.finish, s.sawTool), "stop_sequence": nil},
