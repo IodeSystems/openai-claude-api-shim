@@ -55,6 +55,12 @@ Opus 5.5: 92% of the prompt tokens read from cache.
   named tool is the only tool sent. The model can then still answer in text.
 - Repairs a transcript that was folded or interrupted: a call with no result gets one,
   a result with no call becomes text, and the turns start and end with the user.
+- Thinking crosses as OpenRouter's `reasoning_details`: a thinking block is one
+  `reasoning.text` item with its signature, a `redacted_thinking` block one
+  `reasoning.encrypted` item, format `anthropic-claude-v1`. A reply carries them on the
+  message (a stream sends one delta per block, at the block's end, and the text also as
+  `reasoning_content`). Sent back on an assistant message, they become its thinking
+  blocks again, ahead of its text and `tool_use`, as a tool loop with thinking on needs.
 - Usage reports `cached_tokens`, plus `cache_read_input_tokens` and
   `cache_creation_input_tokens`.
 - Usage also carries an **estimated** `cost` in USD, marked `cost_estimated: true`.
@@ -68,8 +74,9 @@ Opus 5.5: 92% of the prompt tokens read from cache.
 - `temperature`, `top_p`, `top_k`, `seed`, the penalties, `logit_bias`, `logprobs`,
   `n`, `response_format`, `user`, `metadata` and llama.cpp's extensions. Current models
   answer sampling settings with a 400.
-- Thinking blocks. An OpenAI history has no signature, so they are not replayed.
-- Server tools and redacted thinking in a reply.
+- Thinking without a signature: `reasoning_content` on a replayed assistant turn, and a
+  `reasoning_details` item with no signature. Anthropic refuses thinking it did not sign.
+- Server tools in a reply.
 
 A `file` part (or flat `input_file`) whose `file_data` is a data: URI crosses as a
 `document` block: a PDF as a base64 source, text (`text/*`, JSON, XML, YAML) as a

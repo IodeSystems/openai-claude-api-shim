@@ -15,9 +15,18 @@
 //     response_format, user, metadata and every llama.cpp extension. The body is
 //     built from the fields named here, so the rest is dropped by construction.
 //     Current models answer sampling settings with a 400.
-//   - Thinking blocks: an OpenAI history carries no signature, and Anthropic only
-//     accepts blocks it signed. reasoning_content on a replayed turn is dropped.
-//   - Server tools and redacted thinking in a reply have no OpenAI form.
+//   - Thinking without a signature: Anthropic only accepts blocks it signed, so
+//     reasoning_content on a replayed turn is dropped, and so is a
+//     reasoning_details item with no signature.
+//   - Server tools in a reply have no OpenAI form.
+//
+// Thinking crosses both ways as OpenRouter's reasoning_details (see
+// reasoning.go): a thinking block is one reasoning.text item with its text and
+// signature, a redacted_thinking block one reasoning.encrypted item with its
+// data, both format "anthropic-claude-v1". A reply carries them (the message's
+// reasoning_details; on a stream, one delta per block at the block's end); an
+// assistant message that sends them back gets its thinking blocks back, first
+// in its content, as a tool loop that continues with thinking on requires.
 //
 // Refused with an error rather than lost, every one wrapping ErrUnsupportedContent:
 // audio and video parts (the Messages API has no audio or video input), a file
@@ -91,6 +100,8 @@ type oaiMessage struct {
 	Content    json.RawMessage `json:"content"`
 	ToolCalls  []oaiToolCall   `json:"tool_calls"`
 	ToolCallID string          `json:"tool_call_id"`
+	// ReasoningDetails on an assistant message: its thinking, to send back.
+	ReasoningDetails json.RawMessage `json:"reasoning_details"`
 }
 
 type oaiToolCall struct {
@@ -175,6 +186,11 @@ type antBlock struct {
 	IsError      bool            `json:"is_error,omitempty"`
 	Content      []antBlock      `json:"content,omitempty"`
 	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+	// thinking and redacted_thinking blocks. Thinking is a pointer: a signed
+	// block with empty text still needs the field.
+	Thinking  *string `json:"thinking,omitempty"`
+	Signature string  `json:"signature,omitempty"`
+	Data      string  `json:"data,omitempty"`
 }
 
 type antSource struct {
@@ -265,10 +281,12 @@ func Request(body []byte, opts Options) ([]byte, error) {
 			}
 			out.Messages = appendMessage(out.Messages, "user", blocks)
 		case "assistant":
-			blocks, err := partsToBlocks(m.Content)
+			text, err := partsToBlocks(m.Content)
 			if err != nil {
 				return nil, fmt.Errorf("messages[%d]: %w", i, err)
 			}
+			// Thinking first: Anthropic requires it ahead of text and tool_use.
+			blocks := append(thinkingBlocks(m.ReasoningDetails), text...)
 			for _, tc := range m.ToolCalls {
 				blocks = append(blocks, antBlock{
 					Type:  "tool_use",
@@ -278,8 +296,8 @@ func Request(body []byte, opts Options) ([]byte, error) {
 				})
 			}
 			// reasoning_content on a replayed assistant turn is dropped:
-			// Anthropic only accepts thinking blocks it signed, and an OpenAI
-			// history carries no signature.
+			// Anthropic only accepts thinking blocks it signed, and the text
+			// carries no signature. Signed blocks come in reasoning_details.
 			out.Messages = appendMessage(out.Messages, "assistant", blocks)
 		case "tool":
 			blocks, err := partsToBlocks(m.Content)
@@ -819,12 +837,14 @@ type antUsage struct {
 }
 
 type antContent struct {
-	Type     string          `json:"type"`
-	Text     string          `json:"text"`
-	Thinking string          `json:"thinking"`
-	ID       string          `json:"id"`
-	Name     string          `json:"name"`
-	Input    json.RawMessage `json:"input"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Thinking  string          `json:"thinking"`
+	Signature string          `json:"signature"`
+	Data      string          `json:"data"` // redacted_thinking
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
 }
 
 type antResponse struct {
@@ -899,6 +919,7 @@ type oaiMessageOut struct {
 	Role             string           `json:"role"`
 	Content          *string          `json:"content"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ReasoningDetails []reasoningItem  `json:"reasoning_details,omitempty"`
 	ToolCalls        []oaiToolCallOut `json:"tool_calls,omitempty"`
 }
 
@@ -919,8 +940,10 @@ type oaiCompletion struct {
 
 // Response translates a non-streaming Messages reply into a
 // chat.completion. Text blocks concatenate into content, thinking blocks into
-// reasoning_content, tool_use blocks become tool_calls. Server-tool and
-// redacted-thinking blocks have no OpenAI form and are dropped.
+// reasoning_content, tool_use blocks become tool_calls. Thinking and
+// redacted_thinking blocks are also each one reasoning_details item, signature
+// and data kept, so a caller can send them back. Server-tool blocks have no
+// OpenAI form and are dropped.
 func Response(body []byte, opts StreamOptions) ([]byte, error) {
 	var in antResponse
 	if err := json.Unmarshal(body, &in); err != nil {
@@ -938,6 +961,11 @@ func Response(body []byte, opts StreamOptions) ([]byte, error) {
 			text.WriteString(b.Text)
 		case "thinking":
 			reasoning.WriteString(b.Thinking)
+			ch.Message.ReasoningDetails = append(ch.Message.ReasoningDetails,
+				thinkingItem(len(ch.Message.ReasoningDetails), b.Thinking, b.Signature))
+		case "redacted_thinking":
+			ch.Message.ReasoningDetails = append(ch.Message.ReasoningDetails,
+				redactedItem(len(ch.Message.ReasoningDetails), b.Data))
 		case "tool_use":
 			args := string(b.Input)
 			if len(bytes.TrimSpace(b.Input)) == 0 {
@@ -1032,7 +1060,10 @@ func NewStream(emit func([]byte), opts StreamOptions) *Stream {
 //	message_stop             → finish chunk, usage chunk, [DONE]
 //	error                    → {"error":…} chunk, [DONE]
 //	content_block_stop       → "{}" for a call that streamed no arguments
-//	ping, signature_delta    → nothing
+//	signature_delta          → held with the block's text
+//	content_block_stop       → a thinking or redacted_thinking block: one
+//	                           delta {reasoning_details: [item]} (reasoning.go)
+//	ping                     → nothing
 //
 // The usage chunk is sent whether or not the caller asked for
 // stream_options.include_usage: it is what extractUsage meters from, and a
@@ -1049,8 +1080,13 @@ type Stream struct {
 	stop    string
 	tools   map[int]int  // Anthropic content-block index → OpenAI tool_calls index
 	noArgs  map[int]bool // OpenAI tool_calls index → no arguments have streamed
-	started bool
-	done    bool
+	// thinking holds each open thinking/redacted_thinking block by Anthropic
+	// content-block index until its content_block_stop; reasoned counts the
+	// reasoning_details items sent (their index).
+	thinking map[int]*thinkingBlock
+	reasoned int
+	started  bool
+	done     bool
 }
 
 // Feed takes bytes of a Messages event stream, split anywhere.
@@ -1102,6 +1138,7 @@ func (s *Stream) event(raw []byte) {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
 			Thinking    string `json:"thinking"`
+			Signature   string `json:"signature"`
 			PartialJSON string `json:"partial_json"`
 			StopReason  string `json:"stop_reason"`
 			StopDetails struct {
@@ -1129,9 +1166,13 @@ func (s *Stream) event(raw []byte) {
 				s.chunk(oaiDelta{Content: &t}, nil)
 			}
 		case "thinking":
+			s.open(ev.Index, &thinkingBlock{signature: ev.ContentBlock.Signature})
 			if t := ev.ContentBlock.Thinking; t != "" {
+				s.thinking[ev.Index].text.WriteString(t)
 				s.chunk(oaiDelta{ReasoningContent: t}, nil)
 			}
+		case "redacted_thinking":
+			s.open(ev.Index, &thinkingBlock{redacted: true, data: ev.ContentBlock.Data})
 		case "tool_use":
 			if s.tools == nil {
 				s.tools = map[int]int{}
@@ -1153,7 +1194,14 @@ func (s *Stream) event(raw []byte) {
 			}
 		case "thinking_delta":
 			if t := ev.Delta.Thinking; t != "" {
+				if b := s.thinking[ev.Index]; b != nil {
+					b.text.WriteString(t)
+				}
 				s.chunk(oaiDelta{ReasoningContent: t}, nil)
+			}
+		case "signature_delta":
+			if b := s.thinking[ev.Index]; b != nil {
+				b.signature += ev.Delta.Signature
 			}
 		case "input_json_delta":
 			idx, ok := s.tools[ev.Index]
@@ -1165,6 +1213,15 @@ func (s *Stream) event(raw []byte) {
 			}
 		}
 	case "content_block_stop":
+		if b := s.thinking[ev.Index]; b != nil {
+			delete(s.thinking, ev.Index)
+			item := thinkingItem(s.reasoned, b.text.String(), b.signature)
+			if b.redacted {
+				item = redactedItem(s.reasoned, b.data)
+			}
+			s.reasoned++
+			s.chunk(oaiDelta{ReasoningDetails: []reasoningItem{item}}, nil)
+		}
 		// A call with no arguments streams none, and "" is not JSON.
 		if idx, ok := s.tools[ev.Index]; ok && s.noArgs[idx] {
 			s.noArgs[idx] = false
@@ -1229,6 +1286,7 @@ type oaiDelta struct {
 	Role             string           `json:"role,omitempty"`
 	Content          *string          `json:"content,omitempty"`
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ReasoningDetails []reasoningItem  `json:"reasoning_details,omitempty"`
 	ToolCalls        []oaiToolCallOut `json:"tool_calls,omitempty"`
 }
 
